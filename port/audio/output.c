@@ -13,7 +13,9 @@
    stopping and starting. The game's calls to the driver take the same lock and happen at the device's
    current frame. What the game reads back then depends on how far the device has played, so a run is
    not repeatable to the frame: the tests use the game's clock. If the device stops asking for sound
-   for half a second, the game's clock takes over for the rest of the run. */
+   for half a second (the computer slept, the sound server restarted), the game's clock takes over, silent,
+   until the device asks steadily again; a device that stays quiet is closed and opened anew, every two
+   seconds until one plays. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -76,11 +78,18 @@ void port_audio_unlock(void) {
 #define DEVICE_START_BYTES (SPU2_RATE * 4u / 10u)
 #define DEVICE_MAX_BYTES (SPU2_RATE * 4u / 2u)
 #define DEVICE_STALL_MS 500u
+#define DEVICE_STEADY_MS 250u  /* asking again for this long: the device's clock is back */
+#define DEVICE_REOPEN_MS 2000u /* quiet for this long: closed and opened anew */
 
 static SDL_AudioStream *device; /* the sound device's stream (SDL_OpenAudioDeviceStream), NULL with none */
 static int device_playing;          /* the game's clock: the queue has started */
 static uint64_t tick_due_x64;       /* the device's clock: the next tick, in 1/64 SPU2 frames */
 static volatile uint32_t last_callback;
+static uint32_t asking_since;       /* the first callback after the last gap of DEVICE_STALL_MS (under the lock) */
+static int device_lost;             /* the game's clock stands in for a device that stopped asking */
+static uint32_t reopen_time;        /* device_lost: when the device was last given time to ask */
+enum { REOPEN_IDLE, REOPEN_RUNNING, REOPEN_DONE };
+static SDL_AtomicInt reopen_state;  /* the thread that opens the device anew; it owns `device` while RUNNING */
 static int stats_on;
 static uint32_t stats_time;
 static uint32_t stats_min = 0xFFFFFFFFu;
@@ -134,11 +143,16 @@ static void apply_volume(int16_t *frames, int count) {
 static void device_callback(void *user, SDL_AudioStream *stream, int wanted, int total) {
     int16_t chunk[CHUNK_FRAMES * 2];
     int frames = (wanted + 3) / 4;
+    uint32_t now_ms;
 
     (void)user;
     (void)total;
     port_audio_lock();
-    last_callback = (uint32_t)SDL_GetTicks();
+    now_ms = (uint32_t)SDL_GetTicks();
+    if (now_ms - last_callback > DEVICE_STALL_MS) {
+        asking_since = now_ms;
+    }
+    last_callback = now_ms;
     if (!device_clock) {
         port_audio_unlock();
         memset(chunk, 0, sizeof(chunk));
@@ -172,17 +186,86 @@ static void device_callback(void *user, SDL_AudioStream *stream, int wanted, int
     port_audio_unlock();
 }
 
-/* The device stopped asking for sound: the game's clock from here, from the frame the SPU2 is at */
+/* The device stopped asking for sound: the game's clock from here, from the frame the SPU2 is at. The device
+   stays open: after a sleep it mostly starts asking again by itself (find_device) */
 static void fall_back_to_game_clock(void) {
     port_audio_lock();
     device_clock = 0;
     sd_set_clock(0, frame_offset = (int64_t)spu2_time() - (int64_t)(port_ee_cycles() / AUDIO_EE_CYCLES_PER_FRAME));
     fsiopsnd_resume_ticks(port_ee_cycles());
     port_audio_unlock();
-    SDL_DestroyAudioStream(device); /* (closes the device; waits for a callback still running) */
-    device = NULL;
-    fprintf(stderr, "[audio] the sound device stopped asking for sound; the sound now follows the game's clock, "
-                    "without a device\n");
+    device_lost = 1;
+    reopen_time = (uint32_t)SDL_GetTicks();
+    fprintf(stderr, "[audio] the sound device stopped asking for sound; the sound follows the game's clock, unheard, "
+                    "until it is back\n");
+}
+
+/* The driver's next tick on the device's clock, as far ahead as it is on the game's */
+static void tick_due_from_game_clock(uint64_t now) {
+    uint64_t next = fsiopsnd_next_tick();
+    uint64_t ahead = next != UINT64_MAX && next > now ? next - now : 0;
+
+    tick_due_x64 = spu2_time() * 64u + (ahead * 64u + AUDIO_EE_CYCLES_PER_FRAME - 1) / AUDIO_EE_CYCLES_PER_FRAME;
+}
+
+/* The device whose callback makes the sound; it starts paused. NULL: none (SDL_GetError) */
+static SDL_AudioStream *open_pull_device(void) {
+    SDL_AudioSpec spec = { SDL_AUDIO_S16LE, 2, SPU2_RATE };
+
+    return SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, device_callback, NULL);
+}
+
+/* A thread of its own: closing or opening a device can wait on the sound server, and the game must not */
+static int SDLCALL reopen_device(void *user) {
+    (void)user;
+    if (device != NULL) {
+        SDL_DestroyAudioStream(device);
+    }
+    device = open_pull_device();
+    if (device != NULL) {
+        SDL_ResumeAudioStreamDevice(device);
+    }
+    SDL_SetAtomicInt(&reopen_state, REOPEN_DONE);
+    return 0;
+}
+
+/* device_lost, on the game's thread: back to the device's clock once the device asks for sound steadily, from
+   the frame the SPU2 is at; a device that stays quiet is opened anew */
+static void find_device(uint64_t now) {
+    uint32_t now_ms, quiet;
+    int state = SDL_GetAtomicInt(&reopen_state);
+
+    if (state == REOPEN_RUNNING) {
+        return;
+    }
+    if (state == REOPEN_DONE) {
+        SDL_SetAtomicInt(&reopen_state, REOPEN_IDLE);
+        reopen_time = (uint32_t)SDL_GetTicks();
+    }
+    port_audio_lock();
+    now_ms = (uint32_t)SDL_GetTicks(); /* (under the lock: never before last_callback) */
+    quiet = now_ms - last_callback;
+    if (device != NULL && quiet <= DEVICE_STEADY_MS && last_callback - asking_since >= DEVICE_STEADY_MS) {
+        tick_due_from_game_clock(now);
+        sd_set_clock(1, 0);
+        device_clock = 1;
+        device_lost = 0;
+    }
+    port_audio_unlock();
+    if (!device_lost) {
+        fprintf(stderr, "[audio] the sound device is back\n");
+    } else if (quiet > DEVICE_STALL_MS && now_ms - reopen_time >= DEVICE_REOPEN_MS) {
+        SDL_Thread *thread;
+
+        reopen_time = now_ms;
+        SDL_SetAtomicInt(&reopen_state, REOPEN_RUNNING);
+        thread = SDL_CreateThread(reopen_device, "audio reopen", NULL);
+        if (thread == NULL) {
+            SDL_SetAtomicInt(&reopen_state, REOPEN_IDLE);
+        } else {
+            SDL_DetachThread(thread);
+        }
+    }
 }
 #endif
 
@@ -201,7 +284,6 @@ static void open_outputs(void) {
 #ifdef KF4_HAVE_SDL
     stats_on = getenv("KF4_AUDIO_STATS") != NULL;
     if (!port_options.headless && !port_options.no_audio) {
-        SDL_AudioSpec spec;
         int pull = (port_options.audio_dump == NULL && port_options.input == NULL && !port_options.fast &&
                     port_options.record_input == NULL) ||
                    getenv("KF4_AUDIO_DEVICE_CLOCK") != NULL;
@@ -212,12 +294,14 @@ static void open_outputs(void) {
             fprintf(stderr, "[audio] no sound: %s\n", SDL_GetError());
             return;
         }
-        spec.freq = SPU2_RATE;
-        spec.format = SDL_AUDIO_S16LE;
-        spec.channels = 2;
         /* (the stream converts to the device's own format and rate, if they differ; it starts paused) */
-        device = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, pull ? device_callback : NULL,
-                                           NULL);
+        if (pull) {
+            device = open_pull_device();
+        } else {
+            SDL_AudioSpec spec = { SDL_AUDIO_S16LE, 2, SPU2_RATE };
+
+            device = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
+        }
         if (device == NULL) {
             fprintf(stderr, "[audio] no sound device: %s\n", SDL_GetError());
             return;
@@ -226,7 +310,7 @@ static void open_outputs(void) {
             device_clock = 1;
             sd_set_clock(1, 0);
             tick_due_x64 = TICK_FRAMES_X64;
-            last_callback = (uint32_t)SDL_GetTicks();
+            asking_since = last_callback = (uint32_t)SDL_GetTicks();
             SDL_ResumeAudioStreamDevice(device);
         }
     }
@@ -240,7 +324,7 @@ static void output(const int16_t *frames, int count) {
         wav_frames += (uint32_t)count;
     }
 #ifdef KF4_HAVE_SDL
-    if (device != NULL) {
+    if (!device_lost && device != NULL) { /* (a lost device's callback plays silence until it is back) */
         int queued_bytes = SDL_GetAudioStreamQueued(device);
         uint32_t queued = queued_bytes > 0 ? (uint32_t)queued_bytes : 0u;
 
@@ -301,7 +385,11 @@ void port_audio_finish(void) {
         wav = NULL;
     }
 #ifdef KF4_HAVE_SDL
-    if (device != NULL) {
+    /* a device being opened anew right now gets a second; one stuck in the sound server is left to the exit */
+    for (int i = 0; i < 100 && SDL_GetAtomicInt(&reopen_state) == REOPEN_RUNNING; i++) {
+        SDL_Delay(10);
+    }
+    if (SDL_GetAtomicInt(&reopen_state) != REOPEN_RUNNING && device != NULL) {
         SDL_DestroyAudioStream(device);
         device = NULL;
     }
@@ -331,7 +419,8 @@ void port_audio_sync(uint64_t now) {
     }
 #ifdef KF4_HAVE_SDL
     if (device_clock) {
-        uint32_t since = (uint32_t)SDL_GetTicks() - last_callback;
+        uint32_t asked = last_callback; /* (read first: the audio thread may write a later time meanwhile) */
+        uint32_t since = (uint32_t)SDL_GetTicks() - asked;
 
         if (since > DEVICE_STALL_MS) {
             fall_back_to_game_clock();
@@ -341,6 +430,11 @@ void port_audio_sync(uint64_t now) {
                         (double)now / 147456000.0);
                 stats_time = (uint32_t)SDL_GetTicks();
             }
+            return;
+        }
+    } else if (device_lost) {
+        find_device(now);
+        if (device_clock) {
             return;
         }
     }
@@ -362,6 +456,9 @@ uint64_t port_audio_next_event(void) {
 
 void port_audio_event(uint64_t now) {
     port_audio_sync(now);
+    if (device_clock) {
+        return; /* the device came back just now: the audio thread runs the ticks */
+    }
     fsiopsnd_tick(now);
 }
 
@@ -398,10 +495,7 @@ void port_audio_state(PortStateIo *io) {
     if (state_device_clock) {
         tick_due_x64 = state_tick_due_x64;
     } else {
-        uint64_t next = fsiopsnd_next_tick();
-        uint64_t ahead = next != UINT64_MAX && next > now ? next - now : 0;
-
-        tick_due_x64 = spu2_time() * 64u + (ahead * 64u + AUDIO_EE_CYCLES_PER_FRAME - 1) / AUDIO_EE_CYCLES_PER_FRAME;
+        tick_due_from_game_clock(now);
     }
     sd_set_clock(1, 0);
 #endif
