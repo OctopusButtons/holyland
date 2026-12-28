@@ -294,10 +294,11 @@ int port_save_write(int index, const uint8_t record[PORT_SAVE_RECORD_SIZE], cons
         return 0;
     }
     /* A previous write may still be waiting for its final rename. Do not truncate
-       the only complete copy when the destination remains unavailable. */
+       the only complete copy when the destination remains unavailable. A .tmp cut short
+       is no copy of anything: it is written over. */
     if (file_exists(temp) && !file_exists(path)) {
         mend(index);
-        if (file_exists(temp)) {
+        if (file_is_whole(temp)) {
             set_message("save %d: cannot finish the previous write of %s", index + 1, temp);
             return 0;
         }
