@@ -207,6 +207,9 @@ static int found; /* a settings.json was there to read */
 static cJSON *document;
 static int dirty;
 static double dirty_since;
+#define SAVE_AFTER_S 1.0  /* a change is written once nothing has changed for this long */
+#define SAVE_AGAIN_S 60.0 /* a write that failed is tried again */
+static double save_wait_s = SAVE_AFTER_S;
 
 /* ---- The data folder -------------------------------------------------------------------------- */
 static const char *read_env(const char *name) {
@@ -953,8 +956,9 @@ void port_settings_save(void) {
         dirty = 0;
         return; /* a file that could not be read, or a broken one that could not be moved aside, is left alone */
     }
-    /* Keep changes pending until the entire file is in place. Avoid retrying every frame. */
+    /* Keep changes pending until the entire file is in place. */
     dirty_since = port_wall_seconds();
+    save_wait_s = SAVE_AGAIN_S;
     put(document, "version", cJSON_CreateNumber(SETTINGS_VERSION));
     display = section("display");
     put(display, "window_height", cJSON_CreateNumber(s->window_height));
@@ -1096,10 +1100,11 @@ void port_settings_save(void) {
 void port_settings_changed(void) {
     dirty = 1;
     dirty_since = port_wall_seconds();
+    save_wait_s = SAVE_AFTER_S;
 }
 
 void port_settings_poll(void) {
-    if (dirty && port_wall_seconds() - dirty_since > 1.0) {
+    if (dirty && port_wall_seconds() - dirty_since > save_wait_s) {
         port_settings_save();
     }
 }
