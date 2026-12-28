@@ -85,6 +85,7 @@ static struct {
     double yaw;                  /* mouse movement not yet applied, in radians */
     double pitch;
     uint64_t look_vblank;        /* the vblank of the game's last call, and what it said */
+    int reads_since_look;        /* the game's reads of the pad since that call (port_controls_game_read_pad) */
     int look_gameplay;
     int seen_look;
     int previous_gameplay;
@@ -519,6 +520,18 @@ static int in_gameplay(void) {
     return pc.seen_look && pc.look_gameplay && port_vblank_count() - pc.look_vblank <= 2;
 }
 
+/* The player is walking about, however long the game's frames take: each reads the pad once and then moves the
+   player. A menu or a message reads the pad and moves nobody, so its second read says play has stopped. */
+static int in_play_at_any_speed(void) {
+    return pc.seen_look && pc.look_gameplay && pc.reads_since_look <= 1;
+}
+
+void port_controls_game_read_pad(void) {
+    if (pc.reads_since_look < 2) {
+        pc.reads_since_look++;
+    }
+}
+
 int port_mouse_look(int gameplay, float *yaw, float *pitch) {
     double y;
     double p;
@@ -548,6 +561,7 @@ int port_mouse_look(int gameplay, float *yaw, float *pitch) {
     }
     pc.seen_look = 1;
     pc.look_vblank = port_vblank_count();
+    pc.reads_since_look = 0;
     pc.look_gameplay = gameplay;
     if (!gameplay || (!pc.captured && diag_spin_rad_s() == 0.0)) {
         pc.yaw = pc.pitch = 0.0;
@@ -1167,6 +1181,7 @@ static int action_axis(uint64_t held, int low, int high) {
     return l && !h ? 0x00 : h && !l ? 0xFF : 0x80;
 }
 
+#define WALK_BACK_STICK 0x2000 /* the left stick this far back walks back (libpad.c's middle ends there) */
 #define RELEASE_AFTER_MS 250u /* out of play this long before the mouse is let go */
 #define SAMPLE_EVERY_S 0.0005 /* the mouse read between vblanks no more often than this */
 #define SAMPLE_IDLE_S 0.004   /* and this while a controller is what was used last (the mouse's first motion ends it) */
@@ -1301,6 +1316,15 @@ static int binding_listed(HandsPadBindings list, int binding) {
         }
     }
     return 0;
+}
+
+/* The player walks back, by any means: the key, a button the game walks back with (the d-pad's down), or the
+   controller's left stick */
+static int walks_back(uint64_t held, unsigned int buttons, SDL_Gamepad *controller) {
+    if ((held >> ACTION_LEFT_STICK_DOWN & 1u) || (buttons & port_walk_keys_buttons().back)) {
+        return 1;
+    }
+    return controller != NULL && SDL_GetGamepadAxis(controller, SDL_GAMEPAD_AXIS_LEFTY) > WALK_BACK_STICK;
 }
 
 /* Once a vblank: the keyboard, mouse and controller into libpad's buttons and the sticks' keys */
@@ -1447,8 +1471,11 @@ void port_controls_read(unsigned int *buttons, int axis[4], void *sdl_controller
             mod_presses[action - ACTION_MOD_FIRST]++;
         }
     }
-    walk_keys_toggle(&pc.toggles, gameplay && pc.focused, edges >> ACTION_TOGGLE_RUN & 1u,
-                     edges >> ACTION_AUTO_WALK & 1u, held >> ACTION_LEFT_STICK_DOWN & 1u);
+    walk_keys_toggle(&pc.toggles, in_play_at_any_speed() && pc.focused, edges >> ACTION_TOGGLE_RUN & 1u,
+                     edges >> ACTION_AUTO_WALK & 1u, walks_back(held, pressed | pad, controller));
+    if (edges & ((uint64_t)1 << ACTION_QUICK_LOAD | (uint64_t)1 << ACTION_GAME_LOAD)) {
+        pc.toggles = (WalkToggles){0}; /* (a loaded game starts standing still) */
+    }
     if (pc.toggles.forward) {
         held |= (uint64_t)1 << ACTION_LEFT_STICK_UP;
     }
@@ -1528,7 +1555,7 @@ void port_controls_read(unsigned int *buttons, int axis[4], void *sdl_controller
                               (held >> ACTION_LEFT_STICK_DOWN & 1u ? WALK_KEY_BACK : 0u) |
                               (held >> ACTION_LEFT_STICK_LEFT & 1u ? WALK_KEY_LEFT : 0u) |
                               (held >> ACTION_LEFT_STICK_RIGHT & 1u ? WALK_KEY_RIGHT : 0u),
-                          gameplay, port_walk_keys_buttons(), port_walk_keys_instant(), axis);
+                          gameplay || pc.toggles.forward, port_walk_keys_buttons(), port_walk_keys_instant(), axis);
 
     if (gameplay && pc.captured) {
         pc.yaw += dx * RADIANS_PER_PIXEL * sensitivity;
