@@ -1505,6 +1505,20 @@ if(KF4_TESTS)
     add_test(NAME ui_game_art COMMAND ui_game_art_test)
 endif()
 
+# The sound device going quiet and coming back, as over a sleep (port/audio/output.c), on SDL's dummy sound driver
+if(KF4_USE_SDL AND SDL3_FOUND)
+    add_executable(audio_device_lost_test tests/audio_device_lost_test.c)
+    target_include_directories(audio_device_lost_test PRIVATE port/include port/audio third_party/ico-audio)
+    target_compile_definitions(audio_device_lost_test PRIVATE KF4_HAVE_SDL)
+    target_link_libraries(audio_device_lost_test PRIVATE SDL3::SDL3 Threads::Threads)
+    if(NOT WIN32)
+        target_compile_options(audio_device_lost_test PRIVATE -Wall -Wextra -Wshadow)
+    endif()
+    if(KF4_TESTS)
+        add_test(NAME audio_device_lost COMMAND audio_device_lost_test)
+    endif()
+endif()
+
 # A controller's buttons as the player menu's pictures (port/ui/pad_glyphs.hpp): each family's buttons against SDL's
 # own labels, bindings to buttons, the RML written
 if(TARGET SDL3::SDL3)
