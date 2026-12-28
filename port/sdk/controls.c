@@ -67,6 +67,8 @@
 #define RADIANS_PER_PIXEL (0.15 * PI / 180.0)
 #define MAX_TURN (PI / 2.0)
 
+_Static_assert(ACTION_COUNT <= 64, "held actions must fit in a uint64_t");
+
 static struct {
     int captured;                /* the mouse is held (SDL's relative mouse mode) */
     int wants_capture;           /* the player has not let it go (ACTION_CAPTURE_MOUSE) */
@@ -83,6 +85,7 @@ static struct {
     double yaw;                  /* mouse movement not yet applied, in radians */
     double pitch;
     uint64_t look_vblank;        /* the vblank of the game's last call, and what it said */
+    int reads_since_look;        /* the game's reads of the pad since that call (port_controls_game_read_pad) */
     int look_gameplay;
     int seen_look;
     int previous_gameplay;
@@ -93,7 +96,8 @@ static struct {
     int wheel;                   /* wheel movement since the last read: +1 up, -1 down */
     uint32_t tap_until[16];      /* a short press is held this long, so the game's frame sees it */
     uint32_t wheel_until[2];
-    int run;                     /* Run is held, on the keyboard (a controller has no Run) */
+    int run;                     /* Run held or toggled */
+    WalkToggles toggles;
     unsigned int pad_buttons;    /* libpad's buttons held on the controller, at the last read */
     unsigned int action_bit;     /* the game's action button, as its last Player_Update said (cross until then) */
     int listen_action;           /* rebinding: the slot waiting for a press (-1: none) */
@@ -132,6 +136,8 @@ static const struct {
     [ACTION_RIGHT_STICK_LEFT] = {"right_stick_left", OWN_WORD("Right stick left"), 0},
     [ACTION_RIGHT_STICK_RIGHT] = {"right_stick_right", OWN_WORD("Right stick right"), 0},
     [ACTION_RUN] = {"run", OWN_WORD("Run (hold)"), 0},
+    [ACTION_TOGGLE_RUN] = {"toggle_run", OWN_WORD("Run (toggle)"), 0},
+    [ACTION_AUTO_WALK] = {"auto_walk", OWN_WORD("Walk forward (toggle)"), 0},
     [ACTION_CAPTURE_MOUSE] = {"capture_mouse", OWN_WORD("Release / take back the mouse"), 0},
     [ACTION_QUICK_SAVE] = {"quick_save", OWN_WORD("Save state (debugging, same build)"), 0},
     [ACTION_QUICK_LOAD] = {"quick_load", OWN_WORD("Load state (debugging, same build)"), 0},
@@ -514,6 +520,18 @@ static int in_gameplay(void) {
     return pc.seen_look && pc.look_gameplay && port_vblank_count() - pc.look_vblank <= 2;
 }
 
+/* The player is walking about, however long the game's frames take: each reads the pad once and then moves the
+   player. A menu or a message reads the pad and moves nobody, so its second read says play has stopped. */
+static int in_play_at_any_speed(void) {
+    return pc.seen_look && pc.look_gameplay && pc.reads_since_look <= 1;
+}
+
+void port_controls_game_read_pad(void) {
+    if (pc.reads_since_look < 2) {
+        pc.reads_since_look++;
+    }
+}
+
 int port_mouse_look(int gameplay, float *yaw, float *pitch) {
     double y;
     double p;
@@ -543,6 +561,7 @@ int port_mouse_look(int gameplay, float *yaw, float *pitch) {
     }
     pc.seen_look = 1;
     pc.look_vblank = port_vblank_count();
+    pc.reads_since_look = 0;
     pc.look_gameplay = gameplay;
     if (!gameplay || (!pc.captured && diag_spin_rad_s() == 0.0)) {
         pc.yaw = pc.pitch = 0.0;
@@ -1100,6 +1119,7 @@ int port_controls_event(const void *sdl_event) {
     note_device(event);
     if (event->type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         pc.focused = 0;
+        pc.toggles = (WalkToggles){0};
         set_captured(0);
     } else if (event->type == SDL_EVENT_WINDOW_FOCUS_GAINED) {
         pc.focused = 1;
@@ -1161,6 +1181,7 @@ static int action_axis(uint64_t held, int low, int high) {
     return l && !h ? 0x00 : h && !l ? 0xFF : 0x80;
 }
 
+#define WALK_BACK_STICK 0x2000 /* the left stick this far back walks back (libpad.c's middle ends there) */
 #define RELEASE_AFTER_MS 250u /* out of play this long before the mouse is let go */
 #define SAMPLE_EVERY_S 0.0005 /* the mouse read between vblanks no more often than this */
 #define SAMPLE_IDLE_S 0.004   /* and this while a controller is what was used last (the mouse's first motion ends it) */
@@ -1297,6 +1318,15 @@ static int binding_listed(HandsPadBindings list, int binding) {
     return 0;
 }
 
+/* The player walks back, by any means: the key, a button the game walks back with (the d-pad's down), or the
+   controller's left stick */
+static int walks_back(uint64_t held, unsigned int buttons, SDL_Gamepad *controller) {
+    if ((held >> ACTION_LEFT_STICK_DOWN & 1u) || (buttons & port_walk_keys_buttons().back)) {
+        return 1;
+    }
+    return controller != NULL && SDL_GetGamepadAxis(controller, SDL_GAMEPAD_AXIS_LEFTY) > WALK_BACK_STICK;
+}
+
 /* Once a vblank: the keyboard, mouse and controller into libpad's buttons and the sticks' keys */
 void port_controls_read(unsigned int *buttons, int axis[4], void *sdl_controller) {
     SDL_Gamepad *controller = sdl_controller;
@@ -1327,6 +1357,7 @@ void port_controls_read(unsigned int *buttons, int axis[4], void *sdl_controller
         pc.wheel = 0;
         pc.previous_buttons = 0;
         pc.run = 0;
+        pc.toggles = (WalkToggles){0};
         pc.pad_buttons = 0;
         return;
     }
@@ -1440,7 +1471,15 @@ void port_controls_read(unsigned int *buttons, int axis[4], void *sdl_controller
             mod_presses[action - ACTION_MOD_FIRST]++;
         }
     }
-    pc.run = (held_keys >> ACTION_RUN & 1u) != 0;
+    walk_keys_toggle(&pc.toggles, in_play_at_any_speed() && pc.focused, edges >> ACTION_TOGGLE_RUN & 1u,
+                     edges >> ACTION_AUTO_WALK & 1u, walks_back(held, pressed | pad, controller));
+    if (edges & ((uint64_t)1 << ACTION_QUICK_LOAD | (uint64_t)1 << ACTION_GAME_LOAD)) {
+        pc.toggles = (WalkToggles){0}; /* (a loaded game starts standing still) */
+    }
+    if (pc.toggles.forward) {
+        held |= (uint64_t)1 << ACTION_LEFT_STICK_UP;
+    }
+    pc.run = pc.toggles.run || (held_keys >> ACTION_RUN & 1u) != 0;
     pc.pad_buttons = pad;
 
     /* the PC's own keys */
@@ -1516,7 +1555,7 @@ void port_controls_read(unsigned int *buttons, int axis[4], void *sdl_controller
                               (held >> ACTION_LEFT_STICK_DOWN & 1u ? WALK_KEY_BACK : 0u) |
                               (held >> ACTION_LEFT_STICK_LEFT & 1u ? WALK_KEY_LEFT : 0u) |
                               (held >> ACTION_LEFT_STICK_RIGHT & 1u ? WALK_KEY_RIGHT : 0u),
-                          gameplay, port_walk_keys_buttons(), port_walk_keys_instant(), axis);
+                          gameplay || pc.toggles.forward, port_walk_keys_buttons(), port_walk_keys_instant(), axis);
 
     if (gameplay && pc.captured) {
         pc.yaw += dx * RADIANS_PER_PIXEL * sensitivity;

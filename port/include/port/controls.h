@@ -12,6 +12,9 @@
    captured, the player is not in control, or a pad script is playing (so runs stay deterministic).
    A pad script recorded with mouse look (--record-input) gives back the recorded turns instead. */
 int port_mouse_look(int gameplay, float *yaw, float *pitch);
+/* (port/sdk/libpad.c) the game read the first controller: once a frame in play, before port_mouse_look; also in
+   menus, which do not call that */
+void port_controls_game_read_pad(void);
 
 /* 1 while the mouse is what turns the view: it has turned it (port_mouse_look gave a turn, a pad script's recorded
    turns too) since a game controller's last button or stick; 0 from the start until then. Keys change nothing, so
@@ -67,6 +70,8 @@ typedef enum {
     ACTION_RIGHT_STICK_LEFT,
     ACTION_RIGHT_STICK_RIGHT,
     ACTION_RUN,           /* running apart from the action key, keyboard and mouse only (port_controls_run_held) */
+    ACTION_TOGGLE_RUN,
+    ACTION_AUTO_WALK,
     ACTION_CAPTURE_MOUSE, /* let the mouse go in play, or take it back (unbound by default) */
     ACTION_QUICK_SAVE,    /* save states (port/include/port/savestate.h), the quick slot: F5, F7 */
     ACTION_QUICK_LOAD,

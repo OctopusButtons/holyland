@@ -481,6 +481,13 @@ void port_mod_quick_saved(const char *path) {
     save_event(HL_EVENT_SAVE_WRITTEN, key, 0);
 }
 
+void port_mod_quick_removed(const char *path) {
+    char key[300];
+
+    quick_key(path, key, sizeof(key));
+    save_event(HL_EVENT_SAVE_REMOVED, key, 0);
+}
+
 void port_mod_quick_loading(const char *path) {
     char key[300];
 

@@ -42,7 +42,7 @@ extern "C" {
 #endif
 
 #define HL_API_MAJOR 1
-#define HL_API_MINOR 0
+#define HL_API_MINOR 1 /* 1: HL_EVENT_SAVE_REMOVED */
 
 #if defined(_WIN32)
 #define HL_EXPORT __declspec(dllexport)
@@ -65,12 +65,16 @@ typedef enum {
     HL_EVENT_UI_INPUT,      /* ui: a key, button, mouse or controller event (an SDL_Event): return 1 to take it */
     HL_EVENT_UI_BEFORE,     /* ui: each picture, before RmlUi's layout: HlUiSize */
     HL_EVENT_UI_AFTER,      /* ui: each picture, after RmlUi's layout: HlUiSize */
-    HL_EVENT_SHUTDOWN       /* Holyland is closing (from whichever thread ends it): keep what is to be kept; the game
+    HL_EVENT_SHUTDOWN,      /* Holyland is closing (from whichever thread ends it): keep what is to be kept; the game
                                is not to be called */
+    HL_EVENT_SAVE_REMOVED   /* game: Holyland removed a save (the quick save history thins itself out): HlSave; the
+                               mod's own file for that key is to go too (API 1.1) */
 } HlEvent;
 
 /* HL_EVENT_SAVE_*: which save. Keep the mod's own data for it in a file named by `key` in api->data_folder(mod)
-   ("save1" for the first of the save points' three saves, "quick_<file>" for a quick save) */
+   ("save1" for the first of the save points' three saves, "quick_<file>" for a quick save).
+   A slot save also written to history sends a separate SAVE_WRITTEN for the history key first;
+   the history's older saves go as new ones come, each with a SAVE_REMOVED. */
 typedef struct {
     const char *key;
     int slot; /* 1 to 3 for the save points' saves, 0 for a quick save */

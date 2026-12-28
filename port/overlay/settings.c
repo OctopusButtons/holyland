@@ -28,7 +28,7 @@
                     "menu_mouse": ["cross", "circle", "cross"],
                     "bindings": {"square": ["key:Space", "mouse:left", "pad:x"]}},
        "mods":     {"game_speed": 1, "door_speed": 1, "myus_necklace": false, "no_hit_jolt": false, "auto_loot_gold": false,
-                    "equipped_mark": false, "item_categories": false, "detailed_notices": false, "instant_smith": false,
+                    "equipped_mark": false, "item_categories": false, "narrow_map_arrow": false, "detailed_notices": false, "instant_smith": false,
                     "smith_jobs": false,
                     "attack_tracking": 0, "sidestep_room": 100, "hud_fade": "off"},
        "game":     {"language": "fr"},
@@ -136,6 +136,7 @@ PortSettings port_settings = {
     .door_speed = 1,
     .equipped_mark = 0,
     .item_categories = 0,
+    .narrow_map_arrow = 0,
     .detailed_notices = 0,
     .instant_smith = 0,
     .smith_jobs = 0,
@@ -182,6 +183,10 @@ int port_item_categories(void) {
     return port_options.item_categories != 0;
 }
 
+int port_narrow_map_arrow(void) {
+    return port_options.narrow_map_arrow != 0;
+}
+
 /* (the notices: src/game/ui/message.c, via port/host.h) */
 int port_detailed_notices(void) {
     return port_options.detailed_notices != 0;
@@ -202,6 +207,9 @@ static int found; /* a settings.json was there to read */
 static cJSON *document;
 static int dirty;
 static double dirty_since;
+#define SAVE_AFTER_S 1.0  /* a change is written once nothing has changed for this long */
+#define SAVE_AGAIN_S 60.0 /* a write that failed is tried again */
+static double save_wait_s = SAVE_AFTER_S;
 
 /* ---- The data folder -------------------------------------------------------------------------- */
 static const char *read_env(const char *name) {
@@ -324,7 +332,7 @@ static void read_controls(const cJSON *controls) {
                             read_bool(controls, "invert_y", 0));
     port_controls_set_mouse_lead(read_bool(controls, "instant_mouse_look", 0));
     port_twin_stick_set(read_bool(controls, "twin_stick", 0));
-    port_twin_stick_set_view_speed((int)read_number(controls, "stick_turn_speed", PORT_TWIN_STICK_VIEW_SPEED_MIN,
+    port_twin_stick_set_view_speed((int)read_number(controls, "stick_turn_speed", PORT_TWIN_STICK_VIEW_SPEED_DEFAULT,
                                                     PORT_TWIN_STICK_VIEW_SPEED_MIN, PORT_TWIN_STICK_VIEW_SPEED_MAX));
     port_right_stick_set_invert_x(read_bool(controls, "invert_stick_x", 0));
     port_right_stick_set_invert_y(read_bool(controls, "invert_stick_y", 0));
@@ -691,6 +699,8 @@ void port_settings_load(void) {
     s->equipped_mark = read_bool(cJSON_GetObjectItemCaseSensitive(document, "mods"), "equipped_mark", s->equipped_mark);
     s->item_categories = read_bool(cJSON_GetObjectItemCaseSensitive(document, "mods"), "item_categories",
         s->item_categories);
+    s->narrow_map_arrow = read_bool(cJSON_GetObjectItemCaseSensitive(document, "mods"), "narrow_map_arrow",
+        s->narrow_map_arrow);
     s->detailed_notices = read_bool(cJSON_GetObjectItemCaseSensitive(document, "mods"), "detailed_notices",
         s->detailed_notices);
     s->instant_smith = read_bool(cJSON_GetObjectItemCaseSensitive(document, "mods"), "instant_smith", s->instant_smith);
@@ -773,6 +783,7 @@ void port_settings_load(void) {
     }
     port_options.equipped_mark = s->equipped_mark; /* (no command-line switch) */
     port_options.item_categories = s->item_categories; /* (no command-line switch) */
+    port_options.narrow_map_arrow = s->narrow_map_arrow;
     port_options.detailed_notices = s->detailed_notices; /* (no command-line switch) */
     port_options.instant_smith = s->instant_smith;
     port_options.smith_jobs = s->smith_jobs;
@@ -941,10 +952,13 @@ void port_settings_save(void) {
     if (!active || !dirty) {
         return;
     }
-    dirty = 0;
     if (active == 2) {
+        dirty = 0;
         return; /* a file that could not be read, or a broken one that could not be moved aside, is left alone */
     }
+    /* Keep changes pending until the entire file is in place. */
+    dirty_since = port_wall_seconds();
+    save_wait_s = SAVE_AGAIN_S;
     put(document, "version", cJSON_CreateNumber(SETTINGS_VERSION));
     display = section("display");
     put(display, "window_height", cJSON_CreateNumber(s->window_height));
@@ -1032,6 +1046,7 @@ void port_settings_save(void) {
     put(section("mods"), "auto_loot_gold", cJSON_CreateBool(s->auto_loot_gold));
     put(section("mods"), "equipped_mark", cJSON_CreateBool(s->equipped_mark));
     put(section("mods"), "item_categories", cJSON_CreateBool(s->item_categories));
+    put(section("mods"), "narrow_map_arrow", cJSON_CreateBool(s->narrow_map_arrow));
     put(section("mods"), "detailed_notices", cJSON_CreateBool(s->detailed_notices));
     put(section("mods"), "instant_smith", cJSON_CreateBool(s->instant_smith));
     put(section("mods"), "smith_jobs", cJSON_CreateBool(s->smith_jobs));
@@ -1067,23 +1082,29 @@ void port_settings_save(void) {
         cJSON_free(text);
         return;
     }
-    fputs(text, file);
-    fputc('\n', file);
-    fclose(file);
+    int written = fputs(text, file) >= 0 && fputc('\n', file) != EOF;
+    /* A buffered write can first report a full disk on close. */
+    written = fclose(file) == 0 && written;
     cJSON_free(text);
-    if (!port_replace_file(temporary, port_settings_path())) {
+    if (!written) {
+        fprintf(stderr, "[settings] cannot finish writing %s\n", temporary);
+        remove(temporary);
+    } else if (!port_replace_file(temporary, port_settings_path())) {
         fprintf(stderr, "[settings] cannot replace %s\n", port_settings_path());
         remove(temporary);
+    } else {
+        dirty = 0;
     }
 }
 
 void port_settings_changed(void) {
     dirty = 1;
     dirty_since = port_wall_seconds();
+    save_wait_s = SAVE_AFTER_S;
 }
 
 void port_settings_poll(void) {
-    if (dirty && port_wall_seconds() - dirty_since > 1.0) {
+    if (dirty && port_wall_seconds() - dirty_since > save_wait_s) {
         port_settings_save();
     }
 }

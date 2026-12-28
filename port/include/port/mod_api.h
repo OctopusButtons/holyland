@@ -26,10 +26,11 @@ void port_mod_plugins_shutdown(void);
 int port_mod_event(HlEvent event, void *data);
 
 /* (game/saves.c, port/platform/quicksave.c) the game's save `slot` (1 to 3) written or loaded; a quick save's file
-   written or loading */
+   written, loading or removed */
 void port_mod_save_file(int slot, int writing);
 void port_mod_quick_saved(const char *path);
 void port_mod_quick_loading(const char *path);
+void port_mod_quick_removed(const char *path);
 /* (game/quicksave.c) the title; (game/mod_events.c) in play: HL_EVENT_TITLE once, HL_EVENT_NEW_GAME when the game
    reached play from the title without a load */
 void port_mod_title(void);

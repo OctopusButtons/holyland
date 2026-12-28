@@ -37,7 +37,10 @@ static int on_event(HlMod *mod, HlEvent event, void *data, void *user) {
         break;
     case HL_EVENT_SAVE_WRITTEN:
     case HL_EVENT_SAVE_LOADED:
-        api->log(mod, "save %s %s", ((HlSave *)data)->key, event == HL_EVENT_SAVE_WRITTEN ? "written" : "loaded");
+    case HL_EVENT_SAVE_REMOVED:
+        api->log(mod, "save %s %s", ((HlSave *)data)->key, event == HL_EVENT_SAVE_WRITTEN   ? "written"
+                                                              : event == HL_EVENT_SAVE_REMOVED ? "removed"
+                                                                                               : "loaded");
         break;
     default:
         break;
@@ -61,5 +64,6 @@ HL_EXPORT int hl_mod_init(const HlApi *given, HlMod *mod) {
     api->on(mod, HL_EVENT_NEW_GAME, on_event, 0);
     api->on(mod, HL_EVENT_SAVE_WRITTEN, on_event, 0);
     api->on(mod, HL_EVENT_SAVE_LOADED, on_event, 0);
+    api->on(mod, HL_EVENT_SAVE_REMOVED, on_event, 0);
     return HL_API_MAJOR;
 }

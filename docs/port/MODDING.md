@@ -48,7 +48,7 @@ A plugin exports `hl_mod_init(const HlApi *api, HlMod *mod)` and returns `HL_API
 - **About itself**: its folder (to read its own files), a data folder of its own (`<data folder>/mod-data/<mod>`), its
   settings and keys.
 - **Events**: the game's frames (`HL_EVENT_FRAME`, and `HL_EVENT_DRAW` last in the frame, over the HUD), the title, a
-  new game, saves written and loaded (with a key to name the mod's file for that save), and the menus' events for a
+  new game, saves written, loaded and removed (with a key to name the mod's file for that save), and the menus' events for a
   page of its own.
 - **The game**: game (EE) addresses to pointers and back, memory in game RAM (`game_alloc`: what the game's code draws
   from or keeps must be there), any of the game's or Holyland's functions and variables by name (`symbol`), and

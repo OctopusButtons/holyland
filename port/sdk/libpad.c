@@ -687,6 +687,7 @@ int scePadRead(int port, int slot, void *data) {
         out[0] = 0xFF;
         return 0;
     }
+    port_controls_game_read_pad();
     input = port_options.input ? script_input(port_vblank_count()) : live;
     held = ~input.buttons & 0xFFFF; /* the pad sends a pressed button as 0 */
     out[0] = 0;
