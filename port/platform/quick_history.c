@@ -16,6 +16,7 @@
 
 #include "port/automap.h"
 #include "port/hands.h"
+#include "port/mod_api.h"
 #include "port/platform.h"
 #include "port/settings.h"
 
@@ -171,6 +172,7 @@ static void remove_save(uint32_t number) {
     }
     port_automap_quick_removed(path);
     port_hands_quick_removed(path);
+    port_mod_quick_removed(path); /* the mods' plugins: HL_EVENT_SAVE_REMOVED */
 }
 
 void port_quick_history_added(void) {
